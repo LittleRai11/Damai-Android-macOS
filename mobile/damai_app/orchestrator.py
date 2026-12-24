@@ -29,6 +29,14 @@ except ImportError:  # pragma: no cover
 
 from . import (
     ANDROID_UIAUTOMATOR,
+    ORDER_CONFIRM_STABLE_S,
+    ORDER_CROWD_PROGRESS_TEXTS,
+    ORDER_EXPIRED_TEXTS,
+    ORDER_RETRY_CLICK_INTERVAL_S,
+    ORDER_RETRY_TEXT,
+    ORDER_RETRY_TEXTS,
+    ORDER_SUBMIT_IN_PROGRESS_TEXTS,
+    ORDER_UNKNOWN_ERROR_TEXTS,
     AttendeeSelector,
     BuyButtonGuard,
     Config,
@@ -82,6 +90,12 @@ class DamaiBot(
         # Set only when the sale waiter has already sent the first CTA tap.
         # The purchase flow then waits for SKU instead of tapping the detail CTA twice.
         self._sale_cta_click_dispatched = False
+        self._order_submit_progress_seen = False
+        self._order_retry_last_click_at = 0.0
+        self._order_resubmit_ready = False
+        self._order_submit_last_click_at = 0.0
+        self._order_confirm_since = 0.0
+        self._submit_attempted = False
         self._prepare_runtime_config()
         if setup_driver:
             self._setup_driver()
@@ -196,27 +210,24 @@ class DamaiBot(
         self._last_run_outcome = outcome
 
     def _report_pending_order_dialog(self):
-        """检测到「未支付订单弹窗」时的统一上报（真话优先，U-10 同源）。
+        self._set_run_outcome("preexisting_pending_order")
+        self._set_terminal_failure("preexisting_pending_order")
+        logger.warning(
+            "检测到账号已有未支付订单，不能认定为本轮提交成功；"
+            "请手动前往订单页处理，本次未再提交"
+        )
+        return False
 
-        probe_only 从不提交任何订单，此弹窗必然是账号里预先存在的占单（非本次
-        安全探测产生）。旧实现无论何种模式都记 ``order_pending_payment`` →
-        「抢票成功：检测到未支付订单」，会误导安全探测用户以为 probe 下了单
-        （2026-07-11 真机实测）。据实分流，返回 True 语义不变：
-        - probe_only：``preexisting_pending_order`` —— 只做探测提醒，不称成功；
-        - 正式/开发模式：``order_pending_payment`` —— 本轮流程占单，沿用原语义。
-        """
-        if self.config.probe_only:
-            self._set_run_outcome("preexisting_pending_order")
-            logger.info(
-                "探测提醒：账号存在未支付订单（非本次安全探测产生），"
-                "如需可自行前往订单页处理；本次探测未做任何提交"
+    def _handle_unexpected_run_error(self, exc):
+        logger.error(f"抢票过程发生错误: {exc}")
+        if getattr(self, "_submit_attempted", False):
+            if not self._terminal_failure_reason:
+                self._set_terminal_failure("submit_unverified")
+            logger.error(
+                "提交阶段发生异常，订单结果未知；已停止自动重试，请手动检查订单列表"
             )
-        else:
-            self._set_run_outcome("order_pending_payment")
-            logger.info(
-                "检测到未支付订单弹窗（已占单待支付），请立即前往订单页完成支付"
-            )
-        return True
+        elif self.config.preselected_sku and not self._terminal_failure_reason:
+            self._set_terminal_failure("preselected_interrupted")
 
     def _execution_mode_key(self):
         """Return the current execution mode key."""
@@ -258,7 +269,7 @@ class DamaiBot(
             "validation_ready": "开发验证成功：已到订单确认页，未提交订单",
             "order_submitted": "抢票成功：已提交订单",
             "order_pending_payment": "抢票成功：检测到未支付订单，请立即前往支付完成下单",
-            "preexisting_pending_order": "探测提醒：账号存在未支付订单（非本次探测产生），本次未做任何提交",
+            "preexisting_pending_order": "检测到已有未支付订单，不是本轮下单结果，本次未提交订单",
             "order_flow_completed": "抢票流程完成：已执行提交，等待后续结果确认",
         }
         logger.info(
@@ -286,9 +297,20 @@ class DamaiBot(
                 f"检测到未支付订单（已占单待支付），请立即前往订单页支付。{elapsed_suffix}"
             )
             return True
-        if result in ("sold_out", "captcha"):
-            # 失败路径也记录真实结局，禁止虚报成功；不设 terminal，保留可重试语义。
+        if result == "sold_out":
             self._set_run_outcome(result)
+            return False
+        if result == "captcha":
+            self._set_run_outcome(result)
+            self._set_terminal_failure("captcha_required")
+            logger.error(f"触发验证码，已停止自动重试，请手动处理。{elapsed_suffix}")
+            return False
+        if result == "expired":
+            self._set_run_outcome("expired")
+            self._set_terminal_failure("order_page_expired")
+            logger.error(
+                f"当前订单页面已失效或商品已过期，需重新选择，已停止。{elapsed_suffix}"
+            )
             return False
         # timeout / 未知值 — fail closed，避免虚假成功与重复提交
         self._set_terminal_failure("submit_unverified")
@@ -652,7 +674,65 @@ class DamaiBot(
 
         return True
 
-    def verify_order_result(self, timeout=5):
+    def _order_retry_selector(self):
+        pattern = "|".join(ORDER_RETRY_TEXTS)
+        selectors = (
+            (
+                ANDROID_UIAUTOMATOR,
+                f'new UiSelector().textMatches("^({pattern})$")',
+            ),
+            (
+                ANDROID_UIAUTOMATOR,
+                f'new UiSelector().textContains("{ORDER_RETRY_TEXT}").clickable(true)',
+            ),
+        )
+        for selector in selectors:
+            if self._has_element(*selector):
+                return selector
+        return None
+
+    def _order_progress_visible(self):
+        return any(
+            self._has_element(
+                ANDROID_UIAUTOMATOR,
+                f'new UiSelector().textContains("{text}")',
+            )
+            for text in ORDER_CROWD_PROGRESS_TEXTS
+        )
+
+    def _order_expired_visible(self):
+        return any(
+            self._has_element(
+                ANDROID_UIAUTOMATOR,
+                f'new UiSelector().textContains("{text}")',
+            )
+            for text in ORDER_EXPIRED_TEXTS
+        )
+
+    def _order_unknown_error_visible(self):
+        return any(
+            self._has_element(
+                ANDROID_UIAUTOMATOR,
+                f'new UiSelector().textContains("{text}")',
+            )
+            for text in ORDER_UNKNOWN_ERROR_TEXTS
+        )
+
+    def _order_confirm_visible(self):
+        return self._has_element(
+            ANDROID_UIAUTOMATOR, 'new UiSelector().text("立即提交")'
+        )
+
+    def _order_submitting_visible(self):
+        return any(
+            self._has_element(
+                ANDROID_UIAUTOMATOR,
+                f'new UiSelector().textContains("{text}")',
+            )
+            for text in ORDER_SUBMIT_IN_PROGRESS_TEXTS
+        )
+
+    def verify_order_result(self, timeout=5, submit_selectors=None):
         """验证订单提交结果"""
         start = time.time()
         payment_text_selectors = [
@@ -671,12 +751,20 @@ class DamaiBot(
                 logger.info("订单提交成功，已跳转支付页面")
                 return "success"
 
-            # Check page text for various outcomes
+            if self._order_expired_visible():
+                logger.warning("订单页面已失效或商品已过期")
+                return "expired"
+
             if self._has_element(
-                ANDROID_UIAUTOMATOR, 'new UiSelector().textContains("未支付")'
+                ANDROID_UIAUTOMATOR,
+                'new UiSelector().textContains("未支付订单")',
+            ) or self._has_element(
+                ANDROID_UIAUTOMATOR,
+                'new UiSelector().textContains("待支付订单")',
             ):
                 logger.warning("已有未支付订单")
                 return "existing_order"
+
             if (
                 self._has_element(
                     ANDROID_UIAUTOMATOR, 'new UiSelector().textContains("已售罄")'
@@ -690,6 +778,7 @@ class DamaiBot(
             ):
                 logger.warning("票已售罄")
                 return "sold_out"
+
             if self._has_element(
                 ANDROID_UIAUTOMATOR, 'new UiSelector().textContains("滑块")'
             ) or self._has_element(
@@ -697,6 +786,39 @@ class DamaiBot(
             ):
                 logger.warning("触发验证码")
                 return "captcha"
+
+            if self._order_unknown_error_visible():
+                logger.warning("提交结果未知，已停止自动重试")
+                return "timeout"
+
+            if self._order_submitting_visible():
+                self._order_submit_progress_seen = True
+                self._order_resubmit_ready = True
+                self._order_confirm_since = 0.0
+                time.sleep(0.03)
+                continue
+
+            retry_selector = self._order_retry_selector()
+            if retry_selector is not None:
+                self._order_submit_progress_seen = True
+                self._order_resubmit_ready = True
+                self._order_confirm_since = 0.0
+                now = time.monotonic()
+                last_click = getattr(self, "_order_retry_last_click_at", 0.0)
+                if now - last_click >= ORDER_RETRY_CLICK_INTERVAL_S:
+                    if self.ultra_fast_click(*retry_selector, timeout=0.2):
+                        self._order_retry_last_click_at = now
+                        logger.info("抢票人数较多，点击“继续尝试”")
+                time.sleep(0.03)
+                continue
+
+            if self._order_progress_visible():
+                self._order_submit_progress_seen = True
+                self._order_resubmit_ready = True
+                self._order_confirm_since = 0.0
+                time.sleep(0.03)
+                continue
+
             if any(
                 self._has_element(ANDROID_UIAUTOMATOR, selector)
                 for selector in payment_text_selectors
@@ -717,6 +839,34 @@ class DamaiBot(
                     logger.info("订单提交成功，检测到支付页关键控件")
                     return "success"
 
+            if (
+                submit_selectors
+                and self._order_resubmit_ready
+                and self._order_confirm_visible()
+            ):
+                now = time.monotonic()
+                confirm_since = getattr(self, "_order_confirm_since", 0.0)
+                if not confirm_since:
+                    self._order_confirm_since = now
+                    confirm_since = now
+                if (
+                    now - confirm_since >= ORDER_CONFIRM_STABLE_S
+                    and now - self._order_submit_last_click_at >= 0.08
+                ):
+                    for selector in submit_selectors:
+                        if self.ultra_fast_click(*selector, timeout=0.15):
+                            self._order_resubmit_ready = False
+                            self._order_submit_last_click_at = now
+                            self._order_confirm_since = 0.0
+                            self._order_submit_click_count = (
+                                getattr(self, "_order_submit_click_count", 0) + 1
+                            )
+                            logger.info("已返回确认购买页，再次点击“立即提交”")
+                            break
+                time.sleep(0.03)
+                continue
+
+            self._order_confirm_since = 0.0
             time.sleep(0.3)
 
         logger.warning("订单验证超时")
@@ -780,6 +930,7 @@ class DamaiBot(
             self._last_run_outcome = None
             self._sale_cta_click_dispatched = False
             self._sale_dispatch_target = None
+            self._submit_attempted = False
             self._log_execution_mode()
             if (
                 initial_page_probe is None
@@ -817,7 +968,7 @@ class DamaiBot(
                         # sale_waiter 提前点击 CTA，也不能让热路径绕过时间门。
                         self._prepare_detail_page_hot_path()
                         if self.config.preselected_sku:
-                            self._pipeline.prepare_preselected_fixed_point()
+                            self._pipeline.prepare_preselected_target()
                         self.wait_for_sale_start(dispatch_cta=False)
                         # The pipeline timeout covers page transitions, not the wait.
                         start_time = time.time()
@@ -1187,9 +1338,7 @@ class DamaiBot(
             return self._finalize_submit_result(result, start_time=start_time)
 
         except Exception as e:
-            logger.error(f"抢票过程发生错误: {e}")
-            if self.config.preselected_sku and not self._terminal_failure_reason:
-                self._set_terminal_failure("preselected_interrupted")
+            self._handle_unexpected_run_error(e)
             try:
                 from .recovery_strategies import capture_failure_artifacts
 
@@ -1227,7 +1376,14 @@ class DamaiBot(
                 )
                 if fast_attempt > 0 and self.config.fast_retry_interval_ms > 0:
                     time.sleep(self.config.fast_retry_interval_ms / 1000)
-                if self._fast_retry_from_current_state():
+                try:
+                    fast_retry_ok = self._fast_retry_from_current_state()
+                except Exception as exc:
+                    self._handle_unexpected_run_error(exc)
+                    if not getattr(self, "_submit_attempted", False):
+                        raise
+                    fast_retry_ok = False
+                if fast_retry_ok:
                     self._log_success_outcome("快速重试成功：")
                     return True
                 if self._terminal_failure_reason:

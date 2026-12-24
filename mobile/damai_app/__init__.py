@@ -99,6 +99,42 @@ SALE_READY_TEXTS: tuple[str, ...] = (
     "立即抢票",
     "Book Now",  # 国际化场景兜底
 )
+ORDER_RETRY_TEXT = "继续尝试"
+ORDER_RETRY_TEXTS = (ORDER_RETRY_TEXT,)
+ORDER_SUBMIT_IN_PROGRESS_TEXTS = ("尝试提交中",)
+ORDER_CROWD_PROGRESS_TEXTS = (
+    "抢票人数太多",
+    "抢票的人太多",
+    "继续尝试别放弃",
+    "当前排队的人数太多",
+    "排队人数过多",
+    "排队中",
+    "同一时间下单人数过多",
+    "下单人数过多",
+    "访问量太大",
+)
+ORDER_UNKNOWN_ERROR_TEXTS = (
+    "网络开小差",
+    "网络异常",
+    "网络连接失败",
+    "网络不可用",
+    "连接超时",
+    "网络超时",
+    "请检查网络",
+    "系统繁忙",
+    "服务繁忙",
+    "请求失败",
+)
+ORDER_EXPIRED_TEXTS = (
+    "当前访问页面失效",
+    "页面失效",
+    "商品已经过期",
+    "商品已过期",
+    "售票通道已经关闭",
+)
+ORDER_RETRY_CLICK_INTERVAL_S = 0.08
+ORDER_CONFIRM_STABLE_S = 0.35
+ORDER_SUBMIT_VERIFY_TIMEOUT_S = 30.0
 # UiSelector textMatches 用：基于 SALE_READY_TEXTS 自动生成的正则联合
 # （新增/修改 SALE_READY_TEXTS 时此处自动同步，避免文案分散）
 _SALE_READY_TEXT_REGEX_OR = "|".join(f".*{t}.*" for t in SALE_READY_TEXTS)
@@ -185,6 +221,15 @@ from .orchestrator import DamaiBot  # noqa: E402
 __all__ = [
     "DamaiBot",
     "SALE_READY_TEXTS",
+    "ORDER_RETRY_TEXT",
+    "ORDER_RETRY_TEXTS",
+    "ORDER_SUBMIT_IN_PROGRESS_TEXTS",
+    "ORDER_CROWD_PROGRESS_TEXTS",
+    "ORDER_UNKNOWN_ERROR_TEXTS",
+    "ORDER_EXPIRED_TEXTS",
+    "ORDER_RETRY_CLICK_INTERVAL_S",
+    "ORDER_CONFIRM_STABLE_S",
+    "ORDER_SUBMIT_VERIFY_TIMEOUT_S",
     "logger",
     "Config",
     "ANDROID_UIAUTOMATOR",

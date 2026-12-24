@@ -231,7 +231,11 @@ class StateProbeMixin:
         quantity_picker = self._has_element(By.ID, "layout_num")
         submit_button = self._has_element(By.ID, "cn.damai:id/checkbox")
         pending_order_dialog = self._has_element(
-            By.ID, "cn.damai:id/damai_theme_dialog_confirm_btn"
+            ANDROID_UIAUTOMATOR,
+            'new UiSelector().textContains("未支付订单")',
+        ) or self._has_element(
+            ANDROID_UIAUTOMATOR,
+            'new UiSelector().textContains("待支付订单")',
         )
         reservation_mode = False
 

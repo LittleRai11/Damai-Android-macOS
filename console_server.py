@@ -25,7 +25,7 @@ ROOT = Path(__file__).resolve().parent
 CONSOLE_DIR = ROOT / "console"
 CONFIG_DIR = ROOT / "config"
 LOG_DIR = ROOT / "logs"
-VENV_PYTHON = ROOT / ".venv" / "Scripts" / "python.exe"
+VENV_PYTHON = Path(sys.executable)
 HOST = "127.0.0.1"
 PORT = 8765
 

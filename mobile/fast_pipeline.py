@@ -6,9 +6,9 @@ Replaces the cascading-timeout approach (SKU 6s + confirm 8s = 14s dead time)
 with a single deadline shared across all phases after the scheduled wait.
 """
 
+import re
 import threading
 import time
-import re
 import xml.etree.ElementTree as ET
 from typing import Callable, List, Optional, Tuple
 
@@ -20,11 +20,36 @@ except ImportError:
     pass
 
 try:
+    from mobile.preselected_controls import (
+        ControlResolution,
+        describe_resolution,
+        resolve_detail_cta,
+        resolve_sku_confirm,
+    )
+except ImportError:
+    from preselected_controls import (
+        ControlResolution,
+        describe_resolution,
+        resolve_detail_cta,
+        resolve_sku_confirm,
+    )
+
+try:
     from mobile.logger import get_logger
+    from mobile.order_confirmation import (
+        extract_confirmation_selection,
+        extract_price_digits_for_card,
+        parse_price_digits,
+    )
     from mobile.price_selector import card_unavailable
     from mobile.sale_clock import log_dispatch
 except ImportError:
     from logger import get_logger
+    from order_confirmation import (
+        extract_confirmation_selection,
+        extract_price_digits_for_card,
+        parse_price_digits,
+    )
     from price_selector import card_unavailable
     from sale_clock import log_dispatch
 
@@ -37,13 +62,6 @@ _PRICE_PANEL_ID = "cn.damai:id/project_detail_perform_price_flowlayout"
 _QUANTITY_LAYOUT_ID = "cn.damai:id/layout_num"
 _QUANTITY_PLUS_ID = "cn.damai:id/img_jia"
 _DETAIL_CTA_ID = "cn.damai:id/trade_project_detail_purchase_status_bar_container_fl"
-
-# Reservation-ready pages in the current Damai/Xiaomi 15 Pro layout place the
-# detail CTA and the following purchase controls on the same lower-right
-# touch lane.  The direct-tap path deliberately uses this fixed screen point;
-# it must not spend sale-critical time looking up Canvas text or bounds.
-_PRESELECTED_COMMON_TAP_X_RATIO = 0.75
-_PRESELECTED_COMMON_TAP_Y_RATIO = 0.92
 
 # Keys that must all exist in _cached_coords for a warm run.
 _WARM_REQUIRED_KEYS = frozenset(
@@ -100,6 +118,7 @@ class FastPipeline:
 
         self._cached_coords: dict = {}
         self._cached_no_match: set = set()
+        self._expected_price_digits = None
         self._zero_sleep_rehearsal = False
         self._cta_click_perf: Optional[float] = None
         self._cta_click_wall: Optional[float] = None
@@ -203,6 +222,8 @@ class FastPipeline:
         try:
             response = self._device.shell("dumpsys window | grep mCurrentFocus")
             output = getattr(response, "output", None)
+            if output is None and isinstance(response, str):
+                output = response
             if output is None and isinstance(response, (tuple, list)) and response:
                 output = response[0]
             if isinstance(output, str):
@@ -267,36 +288,88 @@ class FastPipeline:
         x = int(left + (right - left) * ratio)
         return (x, (top + bottom) // 2)
 
-    def _preselected_common_tap(self) -> Tuple[int, int]:
-        """Return the fixed common tap point for the reservation fast path.
-
-        This reads only the physical display size.  It never inspects the
-        current view hierarchy, button text, resource ids, or bounds.
-        """
+    def _preselected_screen_size(self) -> Tuple[int, int]:
         try:
             width, height = map(int, self._device.window_size())
         except Exception:
             response = self._device.shell("wm size")
-            sizes = re.findall(r"(?:Physical|Override) size:\s*(\d+)x(\d+)", str(response))
+            sizes = re.findall(
+                r"(?:Physical|Override) size:\s*(\d+)x(\d+)", str(response)
+            )
             if not sizes:
                 raise ValueError("无法读取屏幕尺寸，已停止预约点击")
             width, height = map(int, sizes[-1])
         if not 0 < width < height:
-            raise ValueError("预约连点需要有效的竖屏尺寸，请检查手机显示方向")
-        point = (
-            int(width * _PRESELECTED_COMMON_TAP_X_RATIO),
-            int(height * _PRESELECTED_COMMON_TAP_Y_RATIO),
-        )
-        logger.info("预约连点固定共同落点: %s（屏幕 %sx%s）", point, width, height)
-        return point
+            raise ValueError("预约动态定位需要有效的竖屏尺寸，请检查手机显示方向")
+        return width, height
 
-    def _dispatch_preselected_fixed_tap(self, point: Tuple[int, int], phase: str, attempt: int) -> None:
-        """Send one fixed-point tap and record it as a state-machine action."""
-        if phase in {"sku", "entry"} and attempt == 1:
+    def _preselected_hierarchy(self):
+        dumper = getattr(self._bot, "_dump_hierarchy_xml", None)
+        if callable(dumper):
+            try:
+                root = dumper()
+            except Exception:
+                root = None
+            if root is not None:
+                return root
+        try:
+            return ET.fromstring(self._device.dump_hierarchy())
+        except Exception:
+            return None
+
+    def _resolve_preselected_control(self, page: str) -> ControlResolution:
+        width, height = self._preselected_screen_size()
+        root = self._preselected_hierarchy()
+        if root is None:
+            resolution = ControlResolution(False, "hierarchy_unavailable")
+        elif page == "detail":
+            resolution = resolve_detail_cta(root, (width, height))
+        else:
+            resolution = resolve_sku_confirm(root, (width, height))
+        logger.info(
+            "预约动态定位：%s",
+            describe_resolution(page, resolution),
+        )
+        return resolution
+
+    def _cache_preselected_target(
+        self, page: str, resolution: ControlResolution
+    ) -> None:
+        prefix = "preselected_" + page
+        if resolution.ready and resolution.point:
+            other = "sku" if page == "detail" else "detail"
+            self._cached_coords.pop("preselected_" + other, None)
+            self._cached_coords.pop("preselected_" + other + "_source", None)
+            self._cached_coords.pop("sku_buy" if page == "detail" else "detail_buy", None)
+            self._cached_coords[prefix] = resolution.point
+            self._cached_coords[prefix + "_source"] = resolution.source
+            self._cached_coords["detail_buy" if page == "detail" else "sku_buy"] = (
+                resolution.point
+            )
+            return
+        self._cached_coords.pop(prefix, None)
+        self._cached_coords.pop(prefix + "_source", None)
+        self._cached_coords.pop("detail_buy" if page == "detail" else "sku_buy", None)
+        self._cached_coords.pop("preselected_common", None)
+
+    def _dispatch_preselected_tap(
+        self,
+        point: Tuple[int, int],
+        phase: str,
+        attempt: int,
+        source: str,
+    ) -> None:
+        if phase == "detail" and attempt == 1:
             self._dispatch_detail(batch_shell_taps, self._device, [point])
         else:
             batch_shell_taps(self._device, [point])
-        logger.info("预约固定落点点击：阶段=%s，第 %d 次", phase, attempt)
+        logger.info(
+            "预约动态落点点击：阶段=%s，来源=%s，第 %d 次，点=%s",
+            phase,
+            source,
+            attempt,
+            point,
+        )
 
     def _preselected_retry_limit(self) -> int:
         """Bound retries so an unchanged/unknown page cannot receive a tap storm."""
@@ -334,42 +407,25 @@ class FastPipeline:
                 time.sleep(0.005)
         return None
 
-    def _tap_preselected_until_state(self, point: Tuple[int, int], target: str, deadline: float):
-        """Retry the same point only while the expected page state is absent."""
-        retry_limit = self._preselected_retry_limit()
-        interval_s = max(
-            0.01,
-            getattr(self._config, "fast_retry_interval_ms", 80) / 1000.0,
-        )
-        for attempt in range(1, retry_limit + 1):
-            if time.time() >= deadline:
-                break
-            if attempt > 1:
-                state = self._preselected_state()
-                if state == "order_confirm_page" or (target == "sku" and state == "sku_page"):
-                    return {"state": state}
-                expected = "detail_page" if target == "sku" else "sku_page"
-                if state != expected or time.time() >= deadline:
-                    logger.warning("无法确认仍在原页面，取消重试（%s）", state)
-                    break
-            self._dispatch_preselected_fixed_tap(point, target, attempt)
-            state = self._wait_for_preselected_state(
-                target,
-                min(deadline, time.time() + 0.35),
-            )
-            if state is not None:
-                return state
-            if attempt < retry_limit and not self._zero_sleep_rehearsal:
-                time.sleep(interval_s)
-        return None
+    def prepare_preselected_target(self) -> Optional[Tuple[int, int]]:
+        resolution = self._resolve_preselected_control("detail")
+        self._cache_preselected_target("detail", resolution)
+        return resolution.point if resolution.ready else None
 
-    def prepare_preselected_fixed_point(self) -> Tuple[int, int]:
-        """Cache the fixed point without locating any control."""
-        point = self._preselected_common_tap()
-        self._cached_coords["detail_buy"] = point
-        self._cached_coords["sku_buy"] = point
-        self._cached_coords["preselected_common"] = point
-        return point
+    def prepare_preselected_fixed_point(self) -> Optional[Tuple[int, int]]:
+        return self.prepare_preselected_target()
+
+    @staticmethod
+    def _preselected_resolution_reason(
+        page: str, resolution: ControlResolution
+    ) -> str:
+        if page == "detail":
+            if resolution.reason in {"not_on_sale", "unexpected_label"}:
+                return "preselected_not_on_sale"
+            return "preselected_detail_cta_missing"
+        if resolution.reason in {"not_on_sale", "unexpected_label"}:
+            return "preselected_sku_confirm_unavailable"
+        return "preselected_sku_confirm_missing"
 
     @staticmethod
     def _selection_failure(path) -> str:
@@ -400,32 +456,130 @@ class FastPipeline:
             return "preselected_unavailable"
         return "preselected_incomplete"
 
-    def _stop_preselected(self, stage: str) -> bool:
+    def _stop_preselected(self, stage: str, fallback_reason: Optional[str] = None) -> bool:
         path = self._capture_failure(stage)
         reason = self._selection_failure(path)
+        if reason == "preselected_unconfirmed" and fallback_reason:
+            reason = fallback_reason
         messages = {
             "sold_out": "底部购买区显示无票或缺货，请在手机上核对库存。",
             "preselected_unavailable": "底部金额为 0，页面有无票标签，无法确认原场次和票档仍有效。",
             "preselected_incomplete": "底部金额为 0，请检查场次、票档和数量是否选中。",
             "preselected_unconfirmed": "未识别到订单确认页，请检查当前页面、预约状态和点击位置。",
+            "preselected_not_on_sale": "页面仍有开售倒计时或仍显示预约状态，未发送点击。请开售后重试。",
+            "preselected_detail_cta_missing": "当前详情页没有识别到可用的购买入口，未发送点击。请保持页面在前台并检查 App 布局。",
+            "preselected_sku_confirm_unavailable": "选票页的确认按钮当前显示预约、缺货或未知状态，未发送点击。",
+            "preselected_sku_confirm_missing": "当前选票页没有定位到确认按钮，未发送点击。请重新演练并保存失败快照。",
         }
         logger.error("%s 已停止，未自动换场或换档。需要改选时请手动操作或重新演练额外选择型。", messages[reason])
         self._bot._set_terminal_failure(reason)
         return False
 
-    def _run_preselected_fixed_validation(self, start_time: float):
-        """Reservation-ready flow: fixed point + state-confirmed retries."""
-        point = self._cached_coords.get("preselected_common") or self.prepare_preselected_fixed_point()
+    def _run_preselected_dynamic_validation(self, start_time: float):
         deadline = time.time() + _PIPELINE_DEADLINE_S
-        entry_probe = self._tap_preselected_until_state(point, "sku", deadline)
-        if not entry_probe:
-            return self._stop_preselected("preselected_entry")
-        if entry_probe["state"] == "order_confirm_page":
+        retry_limit = self._preselected_retry_limit()
+        interval_s = max(
+            0.01,
+            getattr(self._config, "fast_retry_interval_ms", 80) / 1000.0,
+        )
+        state = self._preselected_state()
+        if state == "order_confirm_page":
             return self._finish_confirm(start_time)
-        confirm_probe = self._tap_preselected_until_state(point, "confirm", deadline)
-        if not confirm_probe:
-            return self._stop_preselected("preselected_confirm")
-        return self._finish_confirm(start_time)
+        if state not in {"detail_page", "sku_page"}:
+            transition = self._wait_for_preselected_state(
+                "sku", min(deadline, time.time() + 0.30)
+            )
+            if transition is None:
+                return self._stop_preselected(
+                    "preselected_entry", "preselected_unconfirmed"
+                )
+            if transition["state"] == "order_confirm_page":
+                return self._finish_confirm(start_time)
+            state = "sku_page"
+
+        if state == "detail_page":
+            for attempt in range(1, retry_limit + 1):
+                if time.time() >= deadline:
+                    break
+                if attempt > 1 and self._preselected_state() != "detail_page":
+                    break
+
+                detail = self._resolve_preselected_control("detail")
+                self._cache_preselected_target("detail", detail)
+                if not detail.ready:
+                    return self._stop_preselected(
+                        "preselected_detail_cta",
+                        self._preselected_resolution_reason("detail", detail),
+                    )
+                assert detail.point is not None
+                self._dispatch_preselected_tap(
+                    detail.point, "detail", attempt, detail.source
+                )
+                transition = self._wait_for_preselected_state(
+                    "sku", min(deadline, time.time() + 0.35)
+                )
+                if transition is not None:
+                    if transition["state"] == "order_confirm_page":
+                        return self._finish_confirm(start_time)
+                    break
+                if attempt < retry_limit and not self._zero_sleep_rehearsal:
+                    time.sleep(interval_s)
+            else:
+                return self._stop_preselected(
+                    "preselected_entry", "preselected_unconfirmed"
+                )
+
+            if self._preselected_state() not in {
+                "sku_page",
+                "order_confirm_page",
+            }:
+                return self._stop_preselected(
+                    "preselected_entry", "preselected_unconfirmed"
+                )
+
+        for attempt in range(1, retry_limit + 1):
+            if time.time() >= deadline:
+                break
+            state = self._preselected_state()
+            if state == "order_confirm_page":
+                return self._finish_confirm(start_time)
+            if attempt > 1 and state != "sku_page":
+                break
+
+            sku = self._resolve_preselected_control("sku")
+            while sku.reason == "not_sku_page" and time.time() < deadline:
+                if not self._zero_sleep_rehearsal:
+                    time.sleep(0.02)
+                state = self._preselected_state()
+                if state == "order_confirm_page":
+                    return self._finish_confirm(start_time)
+                if state != "sku_page":
+                    break
+                sku = self._resolve_preselected_control("sku")
+            self._cache_preselected_target("sku", sku)
+            if not sku.ready:
+                return self._stop_preselected(
+                    "preselected_sku_confirm",
+                    self._preselected_resolution_reason("sku", sku),
+                )
+            assert sku.point is not None
+            self._dispatch_preselected_tap(
+                sku.point, "sku", attempt, sku.source
+            )
+            transition = self._wait_for_preselected_state(
+                "confirm", min(deadline, time.time() + 0.35)
+            )
+            if transition is not None:
+                return self._finish_confirm(start_time)
+            if attempt < retry_limit and not self._zero_sleep_rehearsal:
+                time.sleep(interval_s)
+
+        return self._stop_preselected(
+            "preselected_confirm", "preselected_unconfirmed"
+        )
+
+    def _run_preselected_fixed_validation(self, start_time: float):
+        return self._run_preselected_dynamic_validation(start_time)
 
     def _extract_session_coords(self, xml_root) -> Optional[Tuple[int, int]]:
         """Return the configured Canvas session card center from one XML dump."""
@@ -658,7 +812,7 @@ class FastPipeline:
         Returns True on success, None on timeout / failure.
         """
         if self._preselected_sku():
-            return self._run_preselected_fixed_validation(start_time)
+            return self._run_preselected_dynamic_validation(start_time)
         deadline = start_time + _PIPELINE_DEADLINE_S
 
         # Step 1: batch city + detail_buy taps
@@ -792,11 +946,18 @@ class FastPipeline:
         Returns (buy_clicked: bool).
         """
         if self._preselected_sku():
-            # Reservation-ready mode intentionally skips XML and resource-id
-            # lookup.  The same fixed point is valid for the detail CTA and
-            # the two following purchase controls in the agreed layout.
-            point = self.prepare_preselected_fixed_point()
-            self._dispatch_preselected_fixed_tap(point, "entry", 1)
+            detail = self._resolve_preselected_control("detail")
+            self._cache_preselected_target("detail", detail)
+            if not detail.ready:
+                self._stop_preselected(
+                    "preselected_detail_cta",
+                    self._preselected_resolution_reason("detail", detail),
+                )
+                return False
+            assert detail.point is not None
+            self._dispatch_preselected_tap(
+                detail.point, "detail", 1, detail.source
+            )
             return True
 
         bot = self._bot
@@ -892,7 +1053,7 @@ class FastPipeline:
             return self._run_cold_zero_sleep_validation(start_time)
 
         if self._preselected_sku():
-            return self._run_preselected_fixed_validation(start_time)
+            return self._run_preselected_dynamic_validation(start_time)
 
         # --- Phase 1: detail page --- XML dump for city/buy coords, shell batch click ---
         if not self.rush_preselect_and_buy_via_xml():
@@ -944,6 +1105,10 @@ class FastPipeline:
                 return False
             logger.error("fast path stopped at stage=price_coordinates")
             return None
+
+        self._expected_price_digits = parse_price_digits(
+            getattr(self._config, "price", "") or ""
+        ) or extract_price_digits_for_card(sku_xml, self._config.price_index)
 
         # Cache for future warm-pipeline runs.
         self._cached_coords["price"] = price_coords
@@ -999,7 +1164,7 @@ class FastPipeline:
         deadline = start_time + _PIPELINE_DEADLINE_S
 
         if self._preselected_sku():
-            return self._run_preselected_fixed_validation(start_time)
+            return self._run_preselected_dynamic_validation(start_time)
 
         # One hierarchy dump is needed to locate the detail-page CTA.  Do not
         # scan optional dialogs in this diagnostic path.
@@ -1043,6 +1208,9 @@ class FastPipeline:
             if not price_coords or not sku_buy_coords:
                 continue
 
+            self._expected_price_digits = parse_price_digits(
+                getattr(self._config, "price", "") or ""
+            ) or extract_price_digits_for_card(sku_xml, self._config.price_index)
             logger.info(
                 "零休眠演练：直接选择 price_index=%d 并确定购买",
                 self._config.price_index,
@@ -1056,32 +1224,105 @@ class FastPipeline:
 
         return False
 
+    def _confirm_attendee_count(self):
+        checkbox_elements = self._bot._attendee_checkbox_elements()
+        selected_count = self._bot._attendee_selected_count(checkbox_elements)
+        required_count = self._bot._attendee_required_count_on_confirm_page()
+        _coords = []
+        for element in checkbox_elements:
+            try:
+                bounds = getattr(element, "bounds", None)
+                if isinstance(bounds, (list, tuple)) and len(bounds) == 4:
+                    left, top, right, bottom = [int(value) for value in bounds]
+                    _coords.append(((left + right) // 2, (top + bottom) // 2))
+            except Exception:
+                pass
+        if _coords:
+            self._cached_coords["attendee_checkboxes"] = _coords
+        return checkbox_elements, selected_count, required_count
+
+    def _validate_attendee_for_submit(self):
+        bot = self._bot
+        if self._skip_attendee_selection():
+            _, selected_count, required_count = self._confirm_attendee_count()
+            if selected_count < 1 or selected_count != required_count:
+                bot._set_terminal_failure("attendee_unselected")
+                logger.error(
+                    "无法确认已选观演人数量（已选 %d，要求 %d），已停止，未提交",
+                    selected_count,
+                    required_count,
+                )
+                return False
+            logger.info("确认页观演人核对通过：%d/%d", selected_count, required_count)
+            return True
+
+        if not bot._ensure_attendees_selected_on_confirm_page(
+            require_attendee_section=True
+        ):
+            bot._set_terminal_failure("attendee_unselected")
+            logger.error("无法确认观演人已正确选中，已停止，未提交")
+            return False
+
+        _, selected_count, required_count = self._confirm_attendee_count()
+        if selected_count != required_count:
+            bot._set_terminal_failure("attendee_unselected")
+            logger.error(
+                "观演人选择不足或多选（已选 %d，要求 %d），已停止，未提交",
+                selected_count,
+                required_count,
+            )
+            return False
+        logger.info("确认页观演人核对通过：%d/%d", selected_count, required_count)
+        return True
+
+    def _validate_confirmation_selection(self):
+        bot = self._bot
+        xml_root = bot._dump_hierarchy_xml()
+        selection = extract_confirmation_selection(xml_root)
+        if selection is None:
+            bot._set_terminal_failure("selection_unconfirmed")
+            logger.error("无法确认确认购买页上的票档和数量，已停止，未提交")
+            return False
+
+        _, selected_count, _ = self._confirm_attendee_count()
+        if selection.quantity != selected_count:
+            bot._set_terminal_failure("quantity_mismatch")
+            logger.error(
+                "确认页票数 %d 与已选观演人 %d 不一致，已停止，未提交",
+                selection.quantity,
+                selected_count,
+            )
+            return False
+
+        expected_price = getattr(self, "_expected_price_digits", None)
+        if expected_price is None:
+            expected_price = parse_price_digits(
+                getattr(self._config, "price", "") or ""
+            )
+        if expected_price is not None and selection.price_digits != expected_price:
+            bot._set_terminal_failure("price_mismatch")
+            logger.error(
+                "确认页票档价格 %s 与预期价格 %s 不一致，已停止，未提交",
+                selection.price_text,
+                expected_price,
+            )
+            return False
+
+        logger.info(
+            "确认页票档与数量核对通过：%s ×%d，观演人 %d 位",
+            selection.price_text,
+            selection.quantity,
+            selected_count,
+        )
+        return True
+
     def _finish_confirm(self, start_time):
         """Shared tail for the cold pipeline: optionally select attendees."""
         bot = self._bot
-        if self._skip_attendee_selection():
-            logger.info("开发验证极速路径：沿用 App 中已预选的观演人")
-        else:
-            required_count = max(1, len(self._config.users or []))
-            logger.info(f"检测到观演人未选择完成，尝试自动补选（已选 0/{required_count}）")
-            logger.info("开发验证极速路径：按勾选框顺序快速补选观演人")
-
-            # Find and click attendee checkboxes (also caches coords for warm pipeline).
-            checkbox_elements = bot._attendee_checkbox_elements()
-            if checkbox_elements:
-                _coords = []
-                for el in checkbox_elements:
-                    try:
-                        bt = getattr(el, "bounds", None)
-                        if isinstance(bt, (list, tuple)) and len(bt) == 4:
-                            left, top, right, bottom = [int(v) for v in bt]
-                            _coords.append(((left + right) // 2, (top + bottom) // 2))
-                    except Exception:
-                        pass
-                if _coords:
-                    self._cached_coords["attendee_checkboxes"] = _coords
-                for checkbox in checkbox_elements[:required_count]:
-                    bot._click_attendee_checkbox_fast(checkbox)
+        if not self._validate_attendee_for_submit():
+            return False
+        if not self._validate_confirmation_selection():
+            return False
 
         ready_perf = time.perf_counter()
         if self._config.if_commit_order:
@@ -1120,7 +1361,7 @@ class FastPipeline:
     def run_warm_validation(self, start_time):
         """Reuse detail coordinates but never trust stale session or price cards."""
         if self._preselected_sku():
-            return self._run_preselected_fixed_validation(start_time)
+            return self._run_preselected_dynamic_validation(start_time)
         coords = self._cached_coords
         no_match = self._cached_no_match
 

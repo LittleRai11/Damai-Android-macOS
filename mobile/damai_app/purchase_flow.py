@@ -11,6 +11,7 @@ import logging
 import time
 
 from . import (
+    ORDER_SUBMIT_VERIFY_TIMEOUT_S,
     _SALE_READY_TEXT_REGEX_OR,
     logger,
 )
@@ -166,69 +167,52 @@ class PurchaseFlowMixin:
 
     def _submit_order_fast(self, submit_selectors):
         """Attempt submit quickly and retry within the confirm page before falling back."""
-        attempt_count = 3
-        has_submitted_once = False
         t0 = time.monotonic()
-        for attempt in range(attempt_count):
-            submit_success = False
-            if self.ultra_fast_click(*submit_selectors[0], timeout=0.35):
-                submit_success = True
-            elif self.ultra_fast_click(*submit_selectors[1], timeout=0.35):
-                submit_success = True
-            elif self.smart_wait_and_click(
-                *submit_selectors[0], submit_selectors[1:], timeout=0.6
-            ):
-                submit_success = True
+        deadline = t0 + ORDER_SUBMIT_VERIFY_TIMEOUT_S
+        self._submit_attempted = True
+        self._order_submit_click_count = 0
+        self._order_submit_progress_seen = False
+        self._order_retry_last_click_at = 0.0
+        self._order_resubmit_ready = False
+        self._order_submit_last_click_at = 0.0
+        self._order_confirm_since = 0.0
 
-            if not submit_success:
-                logger.warning("提交订单按钮未找到，请手动确认订单状态")
-                if has_submitted_once:
-                    followup_result = self.verify_order_result(timeout=2)
-                    if followup_result != "timeout":
-                        log_event(
-                            logger,
-                            "order_submitted",
-                            success=followup_result not in ("timeout", "failed"),
-                            result=followup_result,
-                            attempts=attempt + 1,
-                            duration_ms=int((time.monotonic() - t0) * 1000),
-                        )
-                        return followup_result
-                log_event(
-                    logger,
-                    "order_submitted",
-                    level=logging.WARNING,
-                    success=False,
-                    result="button_not_found",
-                    attempts=attempt + 1,
-                    duration_ms=int((time.monotonic() - t0) * 1000),
-                )
-                return "timeout"
+        submit_success = False
+        if self.ultra_fast_click(*submit_selectors[0], timeout=0.35):
+            submit_success = True
+        elif self.ultra_fast_click(*submit_selectors[1], timeout=0.35):
+            submit_success = True
+        elif self.smart_wait_and_click(
+            *submit_selectors[0], submit_selectors[1:], timeout=0.6
+        ):
+            submit_success = True
 
-            has_submitted_once = True
-            verify_timeout = 1.2 if attempt < attempt_count - 1 else 3
-            result = self.verify_order_result(timeout=verify_timeout)
-            if result != "timeout":
-                log_event(
-                    logger,
-                    "order_submitted",
-                    success=result not in ("timeout", "failed"),
-                    result=result,
-                    attempts=attempt + 1,
-                    duration_ms=int((time.monotonic() - t0) * 1000),
-                )
-                return result
-            logger.warning(
-                f"提交后暂未确认结果，快速重试提交 {attempt + 2}/{attempt_count}"
+        if not submit_success:
+            logger.warning("提交订单按钮未找到，请手动确认订单状态")
+            log_event(
+                logger,
+                "order_submitted",
+                level=logging.WARNING,
+                success=False,
+                result="button_not_found",
+                attempts=1,
+                duration_ms=int((time.monotonic() - t0) * 1000),
             )
+            return "timeout"
 
+        self._order_submit_click_count = 1
+        self._order_submit_last_click_at = time.monotonic()
+        result = self.verify_order_result(
+            timeout=max(0.0, deadline - time.monotonic()),
+            submit_selectors=submit_selectors,
+        )
         log_event(
             logger,
             "order_submitted",
-            level=logging.WARNING,
-            success=False,
-            result="timeout",
-            attempts=attempt_count,
+            level=logging.WARNING if result == "timeout" else logging.INFO,
+            success=result in ("success", "existing_order"),
+            result=result,
+            attempts=max(1, getattr(self, "_order_submit_click_count", 1)),
             duration_ms=int((time.monotonic() - t0) * 1000),
         )
-        return "timeout"
+        return result

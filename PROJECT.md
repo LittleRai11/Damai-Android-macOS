@@ -10,8 +10,8 @@
 - The recommended entry is `start-console.bat`. The console generates ignored local files and launches the Python module with allowlisted configuration paths.
 - Formal controls stay separate from rehearsal controls and require an explicit no-payment confirmation.
 - The status area should answer the next user decision: show “演练是否就绪” with “可以开始 / 进行中 / 等待环境”, not only an internal process state.
-- The reservation-ready path uses one fixed common screen point with state-confirmed, bounded retries. It must not dump the SKU hierarchy or locate `btn_buy_view` at sale time; a changed device layout requires a rehearsal before formal use.
-- Current-device verification: Xiaomi 15 Pro at 1080x2400 successfully responds to the fixed point `(810, 2208)` on the reservation-ready second page.
+- The reservation-ready path resolves the detail CTA and the SKU confirm button separately from the live UIAutomator hierarchy before each tap. It must not reuse one full-screen ratio point across pages. Countdown/预约 labels block the tap; retries re-read the current page and bounds.
+- Current-device verification: on an iQOO Z5 (V2148A, Android 13, 1080x2400), the 2026-12-24 detail CTA bounds were `[315,2238][1050,2373]` and the resolver chose `(866, 2305)`. The former `(810, 2208)` point was outside. The page was pre-sale, so post-sale transitions and SKU-page bounds remain to be rehearsed on this phone.
 - Keep scheduled rehearsal and formal delay settings identical. Log the planned time and computer dispatch time in Beijing time. These timestamps cannot measure the platform clock.
 - A reservation is a selection preference. Neither a zero total nor a sold-out sibling card proves that the chosen price is sold out. Stop on an invalid selection without substituting a different tier.
 

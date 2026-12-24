@@ -310,6 +310,9 @@ class PageProbe:
         activity = self.get_current_activity()
         logger.debug("page probe (fast): activity=%s", activity)
 
+        if self._has_pending_order_dialog():
+            return _make_result(state="pending_order_dialog", pending_order_dialog=True)
+
         for substring, state in _ACTIVITY_STATE_MAP:
             if substring in activity:
                 return _make_result(state=state)
@@ -331,6 +334,10 @@ class PageProbe:
         """
         activity = self.get_current_activity()
         logger.debug("page probe (full): activity=%s", activity)
+
+        pending = self._has_pending_order_dialog()
+        if pending:
+            return _make_result(state="pending_order_dialog", pending_order_dialog=True)
 
         # ------------------------------------------------------------------
         # Fast path: Activity-based detection with minimal confirmation
@@ -379,9 +386,6 @@ class PageProbe:
         # Check consent dialog first (blocks everything else)
         if self._exists_by_resource_id("cn.damai:id/id_boot_action_agree"):
             return _make_result(state="consent_dialog")
-
-        # Check pending order dialog
-        pending = self._exists_by_text_contains("未支付订单")
 
         # Check order confirm page (submit button)
         submit = self._exists_by_text("立即提交")
@@ -471,6 +475,11 @@ class PageProbe:
             return el.exists
         except Exception:
             return False
+
+    def _has_pending_order_dialog(self) -> bool:
+        return self._exists_by_text_contains(
+            "未支付订单"
+        ) or self._exists_by_text_contains("待支付订单")
 
     def _has_session_picker_markers(self) -> bool:
         """Return True when the multi-session date picker UI is visible.

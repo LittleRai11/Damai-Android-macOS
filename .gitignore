@@ -61,3 +61,17 @@ reference/
 
 # Local, non-committed Claude Code project memory (auto-loaded; overrides/augments CLAUDE.md)
 CLAUDE.local.md
+
+# Local environment
+.venv/
+__pycache__/
+.DS_Store
+.env
+*.bak
+
+# Private screenshots and device data
+damai_check.png
+hierarchy.xml
+screen.png
+*.log
+*.zip
